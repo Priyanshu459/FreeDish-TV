@@ -1,0 +1,14 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+tests/fixtures/hls-multi/
+.env
+.env.local
+*.tsbuildinfo
+src-tauri/target/
+src-tauri/binaries/*.exe
+src-tauri/gen/
+*.log
+Thumbs.db
+.DS_Store
