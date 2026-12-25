@@ -10,6 +10,7 @@ const PORT = Number.isInteger(parsedPort) && parsedPort >= 0 ? parsedPort : 0;
 const app = createApp({
   disableLiveFetch: process.env.DISABLE_LIVE_FETCH === '1',
   serveStatic: false,
+  sidecarToken: process.env.FREEDISH_SIDECAR_TOKEN,
 });
 
 const server = app.listen(PORT, HOST, () => {

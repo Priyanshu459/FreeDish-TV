@@ -12,6 +12,7 @@ interface WindowWithTauri extends Window {
 const LOOPBACK_BACKEND_URL_RE = /^http:\/\/127\.0\.0\.1:\d+$/;
 
 let cachedBaseUrl = '';
+let cachedAuthToken = '';
 
 export function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') {
@@ -62,4 +63,41 @@ export function resolveApiUrl(path: string): string {
 
 export function resetApiBaseUrlForTest(): void {
   cachedBaseUrl = '';
+}
+
+export async function initApiAuthToken(): Promise<string> {
+  if (!isTauriRuntime()) {
+    cachedAuthToken = '';
+    return '';
+  }
+
+  const invoke = (window as WindowWithTauri).__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== 'function') {
+    cachedAuthToken = '';
+    throw new Error('Tauri IPC invoke bridge is unavailable.');
+  }
+
+  const token = await invoke<string>('get_backend_token');
+  if (typeof token !== 'string' || token.trim().length === 0) {
+    cachedAuthToken = '';
+    throw new Error('Invalid sidecar auth token received from Tauri IPC.');
+  }
+
+  cachedAuthToken = token.trim();
+  return cachedAuthToken;
+}
+
+export function getApiAuthHeaders(): Record<string, string> {
+  return cachedAuthToken ? { 'X-FreeDish-Token': cachedAuthToken } : {};
+}
+
+export function shouldAttachSidecarAuth(targetUrl: string): boolean {
+  if (!cachedBaseUrl || !cachedAuthToken) {
+    return false;
+  }
+  return targetUrl.startsWith(`${cachedBaseUrl}/api/`);
+}
+
+export function resetApiAuthTokenForTest(): void {
+  cachedAuthToken = '';
 }

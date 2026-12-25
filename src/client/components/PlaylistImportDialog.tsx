@@ -12,7 +12,9 @@ import {
 import type { ImportedPlaylist, ProxyErrorBody } from '../../shared/types.js';
 import { parseM3U } from '../../shared/m3uParser.js';
 import type { UseAppStateReturn } from '../state/useAppState.js';
-import { resolveApiUrl } from '../api/baseUrl.js';
+import { getApiAuthHeaders, resolveApiUrl } from '../api/baseUrl.js';
+
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export interface PlaylistImportDialogProps {
   open: boolean;
@@ -148,6 +150,11 @@ export function PlaylistImportDialog({
     if (!file) {
       return;
     }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setErrorMessage('Playlist file exceeds the 5 MB size limit.');
+      event.target.value = '';
+      return;
+    }
     try {
       const content = await file.text();
       setTextContent(content);
@@ -175,7 +182,7 @@ export function PlaylistImportDialog({
     try {
       const response = await fetch(resolveApiUrl('/api/playlists/fetch'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getApiAuthHeaders() },
         body: JSON.stringify({
           url: trimmedUrl,
           ...(urlName.trim() ? { name: urlName.trim() } : {}),
@@ -302,7 +309,7 @@ export function PlaylistImportDialog({
     try {
       const response = await fetch(resolveApiUrl('/api/playlists/fetch'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getApiAuthHeaders() },
         body: JSON.stringify({ url: playlist.sourceUrl, name: playlist.name }),
       });
       if (!response.ok) {

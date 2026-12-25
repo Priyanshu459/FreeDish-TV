@@ -10,6 +10,11 @@ async fn get_backend_url(state: tauri::State<'_, SidecarState>) -> Result<String
     state.wait_ready(Duration::from_secs(15)).await
 }
 
+#[tauri::command]
+async fn get_backend_token(state: tauri::State<'_, SidecarState>) -> Result<String, String> {
+    Ok(state.token().to_string())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -18,7 +23,7 @@ pub fn run() {
             app.manage(sidecar_state);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_backend_url])
+        .invoke_handler(tauri::generate_handler![get_backend_url, get_backend_token])
         .build(tauri::generate_context!())
         .expect("error while building FreeDish TV application");
 

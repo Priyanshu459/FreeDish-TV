@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Star } from 'lucide-react';
 import type { Channel, StreamHealthStatus } from '../../shared/types.js';
-import { isValidLogoImage, splitMatchSegments } from './playerHelpers.js';
+import { isSafePublicLogoUrl, isValidLogoImage, splitMatchSegments } from './playerHelpers.js';
 
 export interface ChannelCardProps {
   channel: Channel;
@@ -59,20 +59,23 @@ export function ChannelCard({
   const [imgFailed, setImgFailed] = useState<boolean>(false);
   const [imgLoaded, setImgLoaded] = useState<boolean>(false);
 
+  const safeLogoUrl =
+    channel.logo && isSafePublicLogoUrl(channel.logo) ? channel.logo : undefined;
+
   useEffect(() => {
     setImgFailed(false);
     const img = imgRef.current;
-    if (channel.logo && img?.complete && isValidLogoImage(img.naturalWidth, img.naturalHeight)) {
+    if (safeLogoUrl && img?.complete && isValidLogoImage(img.naturalWidth, img.naturalHeight)) {
       setImgLoaded(true);
     } else {
       setImgLoaded(false);
     }
-  }, [channel.logo]);
+  }, [safeLogoUrl]);
 
   const monogram = computeMonogram(channel.name);
   const toneStyle = { backgroundColor: MONOGRAM_TONES[getToneIndex(channel.id)] };
   const primaryCategory = channel.categories[0] ?? 'General';
-  const showLogo = Boolean(channel.logo) && !imgFailed;
+  const showLogo = Boolean(safeLogoUrl) && !imgFailed;
   const nameSegments = splitMatchSegments(channel.name, highlightQuery);
 
   const metaParts = [
@@ -99,10 +102,10 @@ export function ChannelCard({
             <span className="channel-monogram" style={toneStyle}>
               {monogram}
             </span>
-            {showLogo ? (
+            {showLogo && safeLogoUrl ? (
               <img
                 ref={imgRef}
-                src={channel.logo}
+                src={safeLogoUrl}
                 alt=""
                 loading="lazy"
                 decoding="async"

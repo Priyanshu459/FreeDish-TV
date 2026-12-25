@@ -13,7 +13,12 @@ const LIVE_FETCH_TIMEOUT_MS = 8_000;
 const MAX_CATALOG_PLAYLIST_BYTES = 10 * 1024 * 1024;
 const MAX_CATALOG_CHANNELS = 1_500;
 const UNRELIABLE_LIVE_HOSTS = new Set(['freem3u.xyz']);
+const BROKEN_LIVE_HOSTS = new Set(['58.147.140.106', 'bantel-cdn1.iptvperu.tv']);
 const EKTV_VIDEO_ONLY_RE = /^(https?:\/\/fta\.ektv\.in\/live\/\d+)\/\d+_0\.m3u8$/i;
+const PAKISTANI_TVG_ID_RE = /\.pk(?:@|$)/i;
+const PAKISTANI_NAME_RE = /\bpakistan\b/i;
+const PAKISTANI_BROADCASTER_RE =
+  /\b(geo\s*(?:news|tv|super|kahani|tez|entertainment)|harpal\s*geo|ary\s*(?:news|digital|qtv|zindagi|musik)|hum\s*(?:tv|news|masala|sitaray)|samaa|ptv\s*(?:home|news|sports|world|global|national|bolan|parliament)|dunya\s*news|express\s*(?:news|entertainment)|bol\s*(?:news|entertainment)|dawn\s*news|92\s*news|aaj\s*(?:news|entertainment)|neo\s*news|abb\s*takk|24\s*news\s*hd|city\s*42|lahore\s*news|discover\s*pakistan|madani\s*channel)\b/i;
 
 function normalizeLiveStreamUrl(rawUrl: string): string {
   const match = rawUrl.match(EKTV_VIDEO_ONLY_RE);
@@ -30,6 +35,50 @@ function isUnreliableLiveHost(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isBrokenLiveHost(rawUrl: string): boolean {
+  try {
+    const hostname = new URL(rawUrl).hostname.toLowerCase();
+    return BROKEN_LIVE_HOSTS.has(hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isExcludedPakistaniChannel(channel: Channel): boolean {
+  const country = channel.country.trim().toLowerCase();
+  if (country === 'pakistan' || country === 'pk') {
+    return true;
+  }
+  if (channel.tvgId && PAKISTANI_TVG_ID_RE.test(channel.tvgId.trim())) {
+    return true;
+  }
+  if (
+    PAKISTANI_NAME_RE.test(channel.name) ||
+    PAKISTANI_NAME_RE.test(channel.rawName) ||
+    PAKISTANI_BROADCASTER_RE.test(channel.name) ||
+    PAKISTANI_BROADCASTER_RE.test(channel.rawName)
+  ) {
+    return true;
+  }
+  try {
+    const hostname = new URL(channel.url).hostname.toLowerCase();
+    if (
+      hostname === 'mjunoon.tv' ||
+      hostname.endsWith('.mjunoon.tv') ||
+      hostname.endsWith('.pk')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isAllowedCatalogChannel(channel: Channel): boolean {
+  return !isExcludedPakistaniChannel(channel) && !isBrokenLiveHost(channel.url);
 }
 
 interface LiveFeedConfig {
@@ -262,6 +311,17 @@ function scoreChannelForCap(ch: Channel): number {
   let score = 0;
   if (ch.isFreeDishHighlight) score += 1000;
   if (ch.sourceType === 'freedish') score += 200;
+  try {
+    const host = new URL(ch.url).hostname.toLowerCase();
+    if (host === 'edge02.cdn.omxx.net') {
+      score += 150;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  if (ch.categories.some((cat) => cat.toLowerCase() === 'kids')) {
+    score += 60;
+  }
   if (ch.url.startsWith('https://')) score += 50;
   if (ch.logo) score += 25;
   if (ch.qualityBadge === '1080p') score += 15;
@@ -336,14 +396,15 @@ export class CatalogService {
     sourceMeta: CatalogResponse['meta']['sources'][number];
     usedFallback: boolean;
   }> {
+    const safeFallback = fallbackChannels.filter(isAllowedCatalogChannel);
     if (this.disableLiveFetch) {
       return {
-        channels: fallbackChannels,
+        channels: safeFallback,
         sourceMeta: {
           id: feed.id,
           label: feed.label,
           status: 'fallback',
-          count: fallbackChannels.length,
+          count: safeFallback.length,
         },
         usedFallback: true,
       };
@@ -381,13 +442,14 @@ export class CatalogService {
         defaultLanguage: feed.defaultLanguage,
       });
 
-      if (parsed.channels.length === 0) {
+      const filteredLive = parsed.channels.filter(isAllowedCatalogChannel);
+      if (filteredLive.length === 0) {
         throw new Error('Parsed 0 channels from live feed.');
       }
 
       const merged = mergeChannelsWithPreference(
-        parsed.channels,
-        fallbackChannels,
+        filteredLive,
+        safeFallback,
       );
       return {
         channels: merged,
@@ -401,12 +463,12 @@ export class CatalogService {
       };
     } catch {
       return {
-        channels: fallbackChannels,
+        channels: safeFallback,
         sourceMeta: {
           id: feed.id,
           label: feed.label,
           status: 'fallback',
-          count: fallbackChannels.length,
+          count: safeFallback.length,
         },
         usedFallback: true,
       };

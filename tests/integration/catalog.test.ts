@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/server/app.js';
 import { getFallbackChannels } from '../../src/server/data/fallbackCatalog.js';
 import { CatalogService } from '../../src/server/services/catalogService.js';
+import { extractFacets } from '../../src/shared/catalogFilter.js';
 import type {
   CatalogResponse,
   ProxyErrorBody,
@@ -113,6 +114,51 @@ describe('/api/catalog & /api/playlists/fetch integration', () => {
             'https://live-mock.example.org/world/master.m3u8',
           ].join('\n'),
         );
+        return;
+      }
+
+      if (urlObj.pathname === '/feeds/int-pakistan.m3u') {
+        res.writeHead(200, { 'Content-Type': 'audio/x-mpegurl' });
+        res.end(
+          [
+            '#EXTM3U',
+            '#EXTINF:-1 tvg-id="CartoonNetwork.pk@SD" tvg-country="Pakistan" tvg-language="Urdu" group-title="Kids",Cartoon Network (Pakistan)',
+            'https://vodzong.mjunoon.tv:8087/streamtest/cartoon-network-87/live/87H/chunks.m3u8',
+            '#EXTINF:-1 tvg-id="HarPalGeo.pk@SD" tvg-country="Pakistan" tvg-language="Urdu" group-title="Entertainment",HarPal Geo',
+            'https://jk3lz82elw79-hls-live.5centscdn.com/harPalGeo/955ad3298db330b5ee880c2c9e6f23a0.sdp/playlist.m3u8',
+            '#EXTINF:-1 tvg-id="HumTV.pk@SD" tvg-country="Pakistan" tvg-language="Urdu" group-title="Entertainment",Hum TV SD',
+            'https://cdn4.mjunoon.tv:8087/streamtest/82M/chunks.m3u8',
+            '#EXTINF:-1 tvg-id="ARYNews.pk@HD" tvg-country="PK" group-title="News",ARY News',
+            'https://live.arynews.pk/ary/index.m3u8',
+            '#EXTINF:-1 group-title="News",Samaa TV',
+            'https://stream.example.com/samaa.m3u8',
+            '#EXTINF:-1 group-title="News",PTV News',
+            'https://stream.example.com/ptv.m3u8',
+            '#EXTINF:-1 tvg-id="LiveWorld.uk@HD" tvg-country="United Kingdom" tvg-language="English" group-title="News",World News Live (1080p)',
+            'https://live-mock.example.org/world/master.m3u8',
+          ].join('\n'),
+        );
+        return;
+      }
+
+      if (urlObj.pathname === '/feeds/int-disney-capped.m3u') {
+        res.writeHead(200, { 'Content-Type': 'audio/x-mpegurl' });
+        const lines = [
+          '#EXTM3U',
+          '#EXTINF:-1 tvg-id="DisneyInternationalHD.in@SD" tvg-country="India" group-title="Kids",Disney International HD',
+          'http://58.147.140.106:8000/play/a0bi/index.m3u8',
+          '#EXTINF:-1 tvg-id="DisneyChannelLatinAmericaSouth.ar@SD" group-title="Kids",Disney Channel Latin America South',
+          'https://bantel-cdn1.iptvperu.tv:1936/btnscrtn/disney-channel-key/chunks.m3u8',
+          '#EXTINF:-1 tvg-id="DisneyChannel.se@SD" tvg-country="Sweden" group-title="Kids",Disney Channel Scandinavia',
+          'http://edge02.cdn.omxx.net/live/se/se/disney/disney_channel/index.m3u8',
+        ];
+        for (let i = 1; i <= 1550; i += 1) {
+          lines.push(
+            `#EXTINF:-1 tvg-logo="https://img.example.com/f${i}.png" group-title="General",Filler Channel ${i} (1080p)`,
+            `https://filler.example.org/stream/${i}/index.m3u8`,
+          );
+        }
+        res.end(lines.join('\n'));
         return;
       }
 
@@ -514,5 +560,103 @@ describe('/api/catalog & /api/playlists/fetch integration', () => {
       body: JSON.stringify({ urls: 'not-an-array' }),
     });
     expect(badBody.status).toBe(400);
+  });
+
+  it('excludes all Pakistani channels and facets from live and fallback catalogs while retaining Indian DD Kashir and DD Urdu', async () => {
+    const service = new CatalogService({
+      ssrfPolicy: { allowTestLoopbackPorts: [mockServer.port] },
+      liveFeeds: [
+        {
+          id: 'test-in',
+          label: 'Test IN',
+          url: `${mockServer.baseUrl}/feeds/in.m3u`,
+          sourceType: 'freedish',
+          defaultCountry: 'India',
+        },
+        {
+          id: 'test-int-pk',
+          label: 'Test INT Pakistan',
+          url: `${mockServer.baseUrl}/feeds/int-pakistan.m3u`,
+          sourceType: 'international',
+          defaultCountry: 'International',
+        },
+      ],
+    });
+
+    const catalog = await service.getCatalog();
+    const facets = extractFacets(catalog.channels);
+    expect(facets.countries).not.toContain('Pakistan');
+    expect(facets.countries).not.toContain('PK');
+
+    for (const ch of catalog.channels) {
+      expect(ch.country.toLowerCase()).not.toBe('pakistan');
+      expect(ch.tvgId ?? '').not.toMatch(/\.pk(?:@|$)/i);
+      expect(ch.url.toLowerCase()).not.toContain('mjunoon.tv');
+      expect(ch.name.toLowerCase()).not.toMatch(
+        /\b(pakistan|harpal\s*geo|hum\s*tv|ary\s*news|samaa|ptv\s*news)\b/i,
+      );
+    }
+
+    const ddKashir = catalog.channels.find((c) => c.name.includes('DD Kashir'));
+    const ddUrdu = catalog.channels.find((c) => c.name.includes('DD Urdu'));
+    expect(ddKashir?.country).toBe('India');
+    expect(ddUrdu?.country).toBe('India');
+  });
+
+  it('excludes broken Disney hosts (58.147.140.106, bantel-cdn1.iptvperu.tv) and retains working Disney Channel above the 1500 cap', async () => {
+    const service = new CatalogService({
+      ssrfPolicy: { allowTestLoopbackPorts: [mockServer.port] },
+      liveFeeds: [
+        {
+          id: 'test-in',
+          label: 'Test IN',
+          url: `${mockServer.baseUrl}/feeds/in.m3u`,
+          sourceType: 'freedish',
+          defaultCountry: 'India',
+        },
+        {
+          id: 'test-int-disney',
+          label: 'Test INT Disney Capped',
+          url: `${mockServer.baseUrl}/feeds/int-disney-capped.m3u`,
+          sourceType: 'international',
+          defaultCountry: 'International',
+        },
+      ],
+    });
+
+    const catalog = await service.getCatalog();
+    expect(catalog.channels.length).toBeLessThanOrEqual(1500);
+    expect(catalog.channels.some((c) => c.url.includes('58.147.140.106'))).toBe(false);
+    expect(catalog.channels.some((c) => c.url.includes('bantel-cdn1.iptvperu.tv'))).toBe(false);
+
+    const workingUsDisney = catalog.channels.find(
+      (c) => c.url === 'http://edge02.cdn.omxx.net/live/en/us/unit/disney_channel/index.m3u8',
+    );
+    const workingSeDisney = catalog.channels.find(
+      (c) => c.url === 'http://edge02.cdn.omxx.net/live/se/se/disney/disney_channel/index.m3u8',
+    );
+    expect(workingUsDisney).toBeDefined();
+    expect(workingSeDisney).toBeDefined();
+  });
+
+  it('DISABLE_LIVE_FETCH=1 fallback catalog includes working Disney Channel and zero Pakistani channels', async () => {
+    const res = await fetch(`${appServer.baseUrl}/api/catalog`);
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as CatalogResponse;
+    expect(data.meta.usedFallback).toBe(true);
+
+    const facets = extractFacets(data.channels);
+    expect(facets.countries).not.toContain('Pakistan');
+
+    expect(
+      data.channels.some(
+        (c) =>
+          c.name.includes('Disney Channel') &&
+          c.url === 'http://edge02.cdn.omxx.net/live/en/us/unit/disney_channel/index.m3u8',
+      ),
+    ).toBe(true);
+
+    expect(data.channels.find((c) => c.name.includes('DD Kashir'))?.country).toBe('India');
+    expect(data.channels.find((c) => c.name.includes('DD Urdu'))?.country).toBe('India');
   });
 });

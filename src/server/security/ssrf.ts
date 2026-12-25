@@ -95,6 +95,20 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.goog',
 ]);
 
+const DANGEROUS_PORTS = new Set([
+  1433, 3306, 3389, 5432, 6379, 9200, 11211, 27017,
+]);
+
+function isBlockedPort(port: number): boolean {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return true;
+  }
+  if (port < 1024 && port !== 80 && port !== 443) {
+    return true;
+  }
+  return DANGEROUS_PORTS.has(port);
+}
+
 function getAllowedTestLoopbackPorts(policy?: SsrfPolicyOptions): Set<number> {
   const allowed = new Set<number>();
 
@@ -345,8 +359,72 @@ export function isBlockedIp(ip: string): boolean {
       return true;
     }
 
+    // fec0::/10 (Site-local, deprecated)
+    if ((h[0] & 0xffc0) === 0xfec0) {
+      return true;
+    }
+
     // ff00::/8 (Multicast)
     if ((h[0] & 0xff00) === 0xff00) {
+      return true;
+    }
+
+    // 100::/64 (Discard-Only Address Block)
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) {
+      return true;
+    }
+
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (
+      h[0] === 0x0064 &&
+      h[1] === 0xff9b &&
+      h[2] === 0 &&
+      h[3] === 0 &&
+      h[4] === 0 &&
+      h[5] === 0
+    ) {
+      return true;
+    }
+
+    // 64:ff9b:1::/48 (NAT64 local-use prefix)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) {
+      return true;
+    }
+
+    // 2002::/16 (6to4)
+    if (h[0] === 0x2002) {
+      return true;
+    }
+
+    // 2001::/32 (Teredo)
+    if (h[0] === 0x2001 && h[1] === 0x0000) {
+      return true;
+    }
+
+    // 2001:2::/48 (Benchmarking)
+    if (h[0] === 0x2001 && h[1] === 0x0002 && h[2] === 0x0000) {
+      return true;
+    }
+
+    // 2001:20::/28 (ORCHIDv2)
+    if (h[0] === 0x2001 && (h[1] & 0xfff0) === 0x0020) {
+      return true;
+    }
+
+    // 2001:db8::/32 (Documentation)
+    if (h[0] === 0x2001 && h[1] === 0x0db8) {
+      return true;
+    }
+
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (
+      h[0] === 0 &&
+      h[1] === 0 &&
+      h[2] === 0 &&
+      h[3] === 0 &&
+      h[4] === 0xffff &&
+      h[5] === 0
+    ) {
       return true;
     }
 
@@ -506,6 +584,14 @@ export async function validateUpstreamUrl(
       }
     }
     return { url: parsed, addresses, loopbackTestAllowed: true };
+  }
+
+  if (isBlockedPort(effectivePort)) {
+    throw new SsrfError(
+      'SSRF_BLOCKED',
+      403,
+      `Blocked target port ${effectivePort}.`,
+    );
   }
 
   if (isBlockedHostName(hostname)) {

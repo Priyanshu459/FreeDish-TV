@@ -26,6 +26,14 @@ const REJECTED_MIME_PREFIXES = [
   'application/json',
   'application/xml',
   'text/xml',
+  'image/svg+xml',
+  'application/javascript',
+  'text/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/pdf',
+  'text/css',
+  'application/x-shockwave-flash',
 ];
 
 export interface CatalogRouterOptions {
@@ -61,6 +69,8 @@ function looksLikeMarkupOrJson(text: string): boolean {
     trimmed.startsWith('<!doctype') ||
     trimmed.startsWith('<html') ||
     trimmed.startsWith('<?xml') ||
+    trimmed.startsWith('<svg') ||
+    trimmed.startsWith('<script') ||
     trimmed.startsWith('{')
   );
 }

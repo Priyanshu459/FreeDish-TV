@@ -5,7 +5,7 @@ import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/server/app.js';
-import type { CatalogResponse } from '../../src/shared/types.js';
+import type { CatalogResponse, ProxyErrorBody } from '../../src/shared/types.js';
 
 interface SidecarReadyPayload {
   host: string;
@@ -405,6 +405,123 @@ describe('Sidecar entrypoint, Tauri CORS, & Node SEA binary', () => {
         child.stdin?.end();
         await waitForExit(child).catch(() => {});
       }
+    }
+  });
+
+  it('rejects DNS-rebinding Host headers with 403 SSRF_BLOCKED on /api routes', async () => {
+    const port = corsServer.port;
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/health',
+          method: 'GET',
+          headers: {
+            Host: `evil.rebind.com:${port}`,
+          },
+        },
+        (res) => {
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            data += chunk;
+          });
+          res.on('end', () => resolve(`${res.statusCode}\n${data}`));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+    const [statusLine, bodyText] = rawResponse.split('\n');
+    expect(Number(statusLine)).toBe(403);
+    const body = JSON.parse(bodyText) as ProxyErrorBody;
+    expect(body.error.code).toBe('SSRF_BLOCKED');
+  });
+
+  it('enforces X-FreeDish-Token and restricts /api/proxy CORS when sidecarToken is configured', async () => {
+    const secretToken = 'a'.repeat(64);
+    const authedServer = await startHttpServer(
+      createApp({
+        disableLiveFetch: true,
+        serveStatic: false,
+        sidecarToken: secretToken,
+      }),
+    );
+
+    try {
+      // /api/health remains open without token for readiness checks
+      const healthRes = await fetch(`${authedServer.baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+
+      // Missing, wrong, and different-length tokens are rejected with 401 INVALID_URL (no RangeError)
+      for (const route of ['/api/catalog', '/api/proxy']) {
+        for (const headers of [
+          {} as Record<string, string>,
+          { 'X-FreeDish-Token': 'short' },
+          { 'X-FreeDish-Token': 'b'.repeat(64) },
+        ]) {
+          const res = await fetch(`${authedServer.baseUrl}${route}`, { headers });
+          expect(res.status).toBe(401);
+          const body = (await res.json()) as ProxyErrorBody;
+          expect(body.error.code).toBe('INVALID_URL');
+        }
+      }
+
+      // Valid token succeeds on /api/catalog and reaches /api/proxy handler
+      const okCatalog = await fetch(`${authedServer.baseUrl}/api/catalog`, {
+        headers: { 'X-FreeDish-Token': secretToken },
+      });
+      expect(okCatalog.status).toBe(200);
+
+      const okProxyMissingUrl = await fetch(`${authedServer.baseUrl}/api/proxy`, {
+        headers: {
+          Origin: 'http://tauri.localhost',
+          'X-FreeDish-Token': secretToken,
+        },
+      });
+      expect(okProxyMissingUrl.status).toBe(400);
+      expect(okProxyMissingUrl.headers.get('access-control-allow-origin')).toBe(
+        'http://tauri.localhost',
+      );
+      expect(okProxyMissingUrl.headers.get('vary')).toContain('Origin');
+
+      // /api/proxy preflight & response omit ACAO for untrusted origin and never emit '*'
+      const trustedPreflight = await fetch(`${authedServer.baseUrl}/api/proxy`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'http://tauri.localhost' },
+      });
+      expect(trustedPreflight.status).toBe(204);
+      expect(trustedPreflight.headers.get('access-control-allow-origin')).toBe(
+        'http://tauri.localhost',
+      );
+      expect(trustedPreflight.headers.get('vary')).toContain('Origin');
+      expect(
+        trustedPreflight.headers.get('access-control-allow-headers'),
+      ).toContain('X-FreeDish-Token');
+
+      const untrustedPreflight = await fetch(`${authedServer.baseUrl}/api/proxy`, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(untrustedPreflight.status).toBe(204);
+      expect(
+        untrustedPreflight.headers.get('access-control-allow-origin'),
+      ).toBeNull();
+
+      const untrustedProxy = await fetch(`${authedServer.baseUrl}/api/proxy`, {
+        headers: {
+          Origin: 'https://evil.example',
+          'X-FreeDish-Token': secretToken,
+        },
+      });
+      expect(untrustedProxy.status).toBe(400);
+      expect(
+        untrustedProxy.headers.get('access-control-allow-origin'),
+      ).toBeNull();
+    } finally {
+      await authedServer.close();
     }
   });
 });

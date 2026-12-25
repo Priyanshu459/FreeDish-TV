@@ -1,4 +1,5 @@
-import { Router, type Response } from 'express';
+import { Router, type Request, type Response } from 'express';
+import type { Readable } from 'node:stream';
 import type { ProxyErrorBody } from '../../shared/types.js';
 import {
   safeFetch,
@@ -7,7 +8,16 @@ import {
 } from '../security/ssrf.js';
 
 const MAX_PLAYLIST_BYTES = 5 * 1024 * 1024;
+const MAX_REWRITTEN_PLAYLIST_BYTES = 16 * 1024 * 1024;
+const MAX_USER_AGENT_LENGTH = 512;
+const MAX_REFERER_LENGTH = 2048;
 const LEAD_PEEK_BYTES = 4096;
+
+const TRUSTED_DESKTOP_ORIGIN_RE =
+  /^(tauri:\/\/localhost|https?:\/\/(tauri\.localhost|localhost|127\.0\.0\.1)(:\d+)?)$/i;
+
+const VALID_RANGE_HEADER_RE =
+  /^bytes=(?:\d+-\d*|-\d+)(?:,\s*(?:\d+-\d*|-\d+))*$/i;
 
 const REJECTED_MIME_PREFIXES = [
   'text/html',
@@ -15,33 +25,68 @@ const REJECTED_MIME_PREFIXES = [
   'application/json',
   'application/xml',
   'text/xml',
+  'image/svg+xml',
+  'application/javascript',
+  'text/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/pdf',
+  'text/css',
+  'application/x-shockwave-flash',
 ];
 
 export interface ProxyRouterOptions {
   ssrfPolicy?: SsrfPolicyOptions;
   proxyTimeoutMs?: number;
+  sidecarToken?: string;
 }
 
-function applyCorsHeaders(res: Response): void {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+function applyCorsHeaders(
+  req: Request,
+  res: Response,
+  sidecarToken?: string,
+): void {
+  if (sidecarToken) {
+    const origin =
+      typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (origin && TRUSTED_DESKTOP_ORIGIN_RE.test(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+    }
+    res.vary('Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Range, Content-Type, X-FreeDish-Token',
+    );
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+  }
   res.setHeader(
     'Access-Control-Expose-Headers',
     'Content-Length, Content-Range, Content-Type',
   );
 }
 
+function applyProxySecurityHeaders(res: Response): void {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('X-Frame-Options', 'DENY');
+}
+
 function sendProxyError(
+  req: Request,
   res: Response,
   statusCode: number,
   body: ProxyErrorBody,
+  sidecarToken?: string,
 ): void {
   if (res.headersSent) {
     res.destroy();
     return;
   }
-  applyCorsHeaders(res);
+  applyCorsHeaders(req, res, sidecarToken);
   res.status(statusCode).json(body);
 }
 
@@ -56,7 +101,7 @@ function sanitizeUserAgent(rawUa: unknown): string | undefined {
       clean += rawUa[i];
     }
   }
-  clean = clean.trim();
+  clean = clean.trim().slice(0, MAX_USER_AGENT_LENGTH);
   return clean || undefined;
 }
 
@@ -65,7 +110,7 @@ function sanitizeReferer(rawRef: unknown): string | undefined {
     return undefined;
   }
   const trimmed = rawRef.trim();
-  if (!trimmed) {
+  if (!trimmed || trimmed.length > MAX_REFERER_LENGTH) {
     return undefined;
   }
   try {
@@ -76,10 +121,22 @@ function sanitizeReferer(rawRef: unknown): string | undefined {
     if (parsed.username || parsed.password) {
       return undefined;
     }
-    return parsed.toString();
+    const normalized = parsed.toString();
+    return normalized.length <= MAX_REFERER_LENGTH ? normalized : undefined;
   } catch {
     return undefined;
   }
+}
+
+function sanitizeRangeHeader(rawRange: unknown): string | undefined {
+  if (typeof rawRange !== 'string') {
+    return undefined;
+  }
+  const trimmed = rawRange.trim();
+  if (!trimmed || trimmed.length > 256 || /[\r\n]/.test(trimmed)) {
+    return undefined;
+  }
+  return VALID_RANGE_HEADER_RE.test(trimmed) ? trimmed : undefined;
 }
 
 function getHeaderSingle(
@@ -145,6 +202,8 @@ function looksLikeMarkupOrJson(text: string): boolean {
     trimmed.startsWith('<!doctype') ||
     trimmed.startsWith('<html') ||
     trimmed.startsWith('<?xml') ||
+    trimmed.startsWith('<svg') ||
+    trimmed.startsWith('<script') ||
     trimmed.startsWith('{')
   );
 }
@@ -193,10 +252,10 @@ function resolveAndProxyUri(
   baseUrl: string,
   ua?: string,
   ref?: string,
-): string {
+): string | null {
   const trimmed = rawUri.trim();
   if (!trimmed) {
-    return rawUri;
+    return null;
   }
   try {
     const resolved = new URL(trimmed, baseUrl);
@@ -204,9 +263,9 @@ function resolveAndProxyUri(
       return buildProxiedUrl(resolved.toString(), ua, ref);
     }
   } catch {
-    // Keep non-URL values untouched
+    // Block malformed URIs
   }
-  return rawUri;
+  return null;
 }
 
 export function rewriteHlsPlaylist(
@@ -229,13 +288,14 @@ export function rewriteHlsPlaylist(
             return 'URI=""';
           }
           const proxied = resolveAndProxyUri(uriValue, baseUrl, ua, ref);
-          return `URI="${proxied}"`;
+          return proxied === null ? 'URI=""' : `URI="${proxied}"`;
         });
       }
       return line;
     }
 
-    return resolveAndProxyUri(trimmed, baseUrl, ua, ref);
+    const proxiedSegment = resolveAndProxyUri(trimmed, baseUrl, ua, ref);
+    return proxiedSegment === null ? '# blocked-uri' : proxiedSegment;
   });
 
   return rewritten.join('\n');
@@ -260,39 +320,182 @@ function forwardStreamHeaders(
       res.setHeader(headerName, val);
     }
   }
+
+  applyProxySecurityHeaders(res);
+}
+
+function pipeWithIdleTimeout(
+  req: Request,
+  res: Response,
+  bodyStream: Readable,
+  upstreamAbort: () => void,
+  idleTimeoutMs: number,
+  sidecarToken?: string,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let finished = false;
+    let streamEnded = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      bodyStream.removeListener('data', resetIdleTimer);
+      bodyStream.removeListener('end', onEnd);
+      bodyStream.removeListener('close', onStreamClose);
+      bodyStream.removeListener('error', onError);
+      res.removeListener('close', onResClose);
+      res.removeListener('finish', onFinish);
+      res.removeListener('drain', resetIdleTimer);
+    };
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolve();
+    };
+
+    const resetIdleTimer = () => {
+      if (finished) return;
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+      }
+      idleTimer = setTimeout(() => {
+        if (finished) return;
+        upstreamAbort();
+        if (!res.headersSent) {
+          sendProxyError(
+            req,
+            res,
+            504,
+            {
+              error: {
+                code: 'UPSTREAM_TIMEOUT',
+                message: 'Timed out while streaming upstream media.',
+              },
+            },
+            sidecarToken,
+          );
+        } else {
+          res.destroy();
+        }
+        finish();
+      }, idleTimeoutMs);
+    };
+
+    const onEnd = () => {
+      streamEnded = true;
+    };
+
+    const onStreamClose = () => {
+      if (!streamEnded && !finished) {
+        if (!res.headersSent) {
+          sendProxyError(
+            req,
+            res,
+            502,
+            {
+              error: {
+                code: 'UPSTREAM_NETWORK_ERROR',
+                message: 'Upstream stream closed unexpectedly.',
+              },
+            },
+            sidecarToken,
+          );
+        } else {
+          res.destroy();
+        }
+        finish();
+      }
+    };
+
+    const onResClose = () => {
+      if (!res.writableFinished) {
+        upstreamAbort();
+      }
+      finish();
+    };
+
+    const onFinish = () => {
+      finish();
+    };
+
+    const onError = () => {
+      if (!res.headersSent) {
+        sendProxyError(
+          req,
+          res,
+          502,
+          {
+            error: {
+              code: 'UPSTREAM_NETWORK_ERROR',
+              message: 'Upstream stream failed mid-transfer.',
+            },
+          },
+          sidecarToken,
+        );
+      } else {
+        res.destroy();
+      }
+      finish();
+    };
+
+    resetIdleTimer();
+    bodyStream.on('data', resetIdleTimer);
+    bodyStream.on('end', onEnd);
+    bodyStream.on('close', onStreamClose);
+    bodyStream.on('error', onError);
+    res.on('close', onResClose);
+    res.on('finish', onFinish);
+    res.on('drain', resetIdleTimer);
+
+    bodyStream.pipe(res);
+  });
 }
 
 export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
   const router = Router();
   const timeoutMs = options.proxyTimeoutMs ?? 10_000;
+  const sidecarToken = options.sidecarToken;
 
-  router.options('/proxy', (_req, res) => {
-    applyCorsHeaders(res);
+  router.options('/proxy', (req, res) => {
+    applyCorsHeaders(req, res, sidecarToken);
     res.status(204).end();
   });
 
   const handleProxyRequest = async (
-    req: import('express').Request,
+    req: Request,
     res: Response,
     method: 'GET' | 'HEAD',
   ) => {
-    applyCorsHeaders(res);
+    applyCorsHeaders(req, res, sidecarToken);
 
     const rawUrl =
       typeof req.query.url === 'string' ? req.query.url.trim() : '';
 
     if (!rawUrl) {
-      sendProxyError(res, 400, {
-        error: {
-          code: 'MISSING_URL',
-          message: 'Missing required "url" query parameter.',
+      sendProxyError(
+        req,
+        res,
+        400,
+        {
+          error: {
+            code: 'MISSING_URL',
+            message: 'Missing required "url" query parameter.',
+          },
         },
-      });
+        sidecarToken,
+      );
       return;
     }
 
     const ua = sanitizeUserAgent(req.query.ua);
     const ref = sanitizeReferer(req.query.ref);
+    const sanitizedRange =
+      method === 'GET' ? sanitizeRangeHeader(req.headers.range) : undefined;
 
     const forwardHeaders: Record<string, string> = {};
     if (ua) {
@@ -301,12 +504,8 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
     if (ref) {
       forwardHeaders['Referer'] = ref;
     }
-    if (
-      method === 'GET' &&
-      typeof req.headers.range === 'string' &&
-      req.headers.range.trim()
-    ) {
-      forwardHeaders['Range'] = req.headers.range.trim();
+    if (sanitizedRange) {
+      forwardHeaders['Range'] = sanitizedRange;
     }
 
     const startedAt = Date.now();
@@ -333,25 +532,37 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
 
       if (upstream.status >= 400) {
         upstream.abort();
-        sendProxyError(res, 502, {
-          error: {
-            code: 'UPSTREAM_HTTP_ERROR',
-            message: `Upstream server returned HTTP ${upstream.status}.`,
-            upstreamStatus: upstream.status,
+        sendProxyError(
+          req,
+          res,
+          502,
+          {
+            error: {
+              code: 'UPSTREAM_HTTP_ERROR',
+              message: `Upstream server returned HTTP ${upstream.status}.`,
+              upstreamStatus: upstream.status,
+            },
           },
-        });
+          sidecarToken,
+        );
         return;
       }
 
       const mimeType = extractMimeType(upstream.headers['content-type']);
       if (isRejectedMimeType(mimeType)) {
         upstream.abort();
-        sendProxyError(res, 502, {
-          error: {
-            code: 'INVALID_STREAM_CONTENT',
-            message: `Upstream returned unsupported content type "${mimeType}".`,
+        sendProxyError(
+          req,
+          res,
+          502,
+          {
+            error: {
+              code: 'INVALID_STREAM_CONTENT',
+              message: `Upstream returned unsupported content type "${mimeType}".`,
+            },
           },
-        });
+          sidecarToken,
+        );
         return;
       }
 
@@ -372,28 +583,14 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
       if (!shouldInspectLeadingBytes(upstream.finalUrl, mimeType)) {
         forwardStreamHeaders(res, upstream.headers);
         res.status(upstream.status);
-        await new Promise<void>((resolve) => {
-          const finish = () => {
-            res.removeListener('close', finish);
-            resolve();
-          };
-          res.on('close', finish);
-          bodyStream.on('error', () => {
-            if (!res.headersSent) {
-              sendProxyError(res, 502, {
-                error: {
-                  code: 'UPSTREAM_NETWORK_ERROR',
-                  message: 'Upstream stream failed mid-transfer.',
-                },
-              });
-            } else {
-              res.destroy();
-            }
-            finish();
-          });
-          res.on('finish', finish);
-          bodyStream.pipe(res);
-        });
+        await pipeWithIdleTimeout(
+          req,
+          res,
+          bodyStream,
+          upstream.abort,
+          timeoutMs,
+          sidecarToken,
+        );
         return;
       }
 
@@ -431,12 +628,18 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
           if (mode === 'done') return;
           upstream.abort();
           if (!res.headersSent) {
-            sendProxyError(res, 504, {
-              error: {
-                code: 'UPSTREAM_TIMEOUT',
-                message: 'Timed out while reading upstream stream.',
+            sendProxyError(
+              req,
+              res,
+              504,
+              {
+                error: {
+                  code: 'UPSTREAM_TIMEOUT',
+                  message: 'Timed out while reading upstream stream.',
+                },
               },
-            });
+              sidecarToken,
+            );
           } else {
             res.destroy();
           }
@@ -450,13 +653,19 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
 
           if (looksLikeMarkupOrJson(leadSample)) {
             upstream.abort();
-            sendProxyError(res, 502, {
-              error: {
-                code: 'INVALID_STREAM_CONTENT',
-                message:
-                  'Upstream returned HTML, XML, or JSON instead of a valid stream.',
+            sendProxyError(
+              req,
+              res,
+              502,
+              {
+                error: {
+                  code: 'INVALID_STREAM_CONTENT',
+                  message:
+                    'Upstream returned HTML, XML, SVG, script, or JSON instead of a valid stream.',
+                },
               },
-            });
+              sidecarToken,
+            );
             finish();
             return;
           }
@@ -472,12 +681,18 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
                 declaredBytes > MAX_PLAYLIST_BYTES
               ) {
                 upstream.abort();
-                sendProxyError(res, 502, {
-                  error: {
-                    code: 'PAYLOAD_TOO_LARGE',
-                    message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+                sendProxyError(
+                  req,
+                  res,
+                  502,
+                  {
+                    error: {
+                      code: 'PAYLOAD_TOO_LARGE',
+                      message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+                    },
                   },
-                });
+                  sidecarToken,
+                );
                 finish();
                 return;
               }
@@ -485,12 +700,18 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
 
             if (totalBytes > MAX_PLAYLIST_BYTES) {
               upstream.abort();
-              sendProxyError(res, 502, {
-                error: {
-                  code: 'PAYLOAD_TOO_LARGE',
-                  message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+              sendProxyError(
+                req,
+                res,
+                502,
+                {
+                  error: {
+                    code: 'PAYLOAD_TOO_LARGE',
+                    message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+                  },
                 },
-              });
+                sidecarToken,
+              );
               finish();
               return;
             }
@@ -505,6 +726,11 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
           // Confirmed media segment / WebVTT / binary stream
           mode = 'streaming';
           clearTimeout(timer);
+          bodyStream.removeListener('data', onData);
+          bodyStream.removeListener('end', onEnd);
+          bodyStream.removeListener('error', onError);
+          res.removeListener('close', onResClose);
+
           forwardStreamHeaders(res, upstream.headers);
           res.status(upstream.status);
 
@@ -514,26 +740,40 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
 
           if (isEnd) {
             res.end();
-            finish();
+            mode = 'done';
+            resolve();
             return;
           }
 
-          bodyStream.removeListener('data', onData);
-          bodyStream.removeListener('end', onEnd);
-          res.on('finish', finish);
-          bodyStream.pipe(res);
+          void pipeWithIdleTimeout(
+            req,
+            res,
+            bodyStream,
+            upstream.abort,
+            timeoutMs,
+            sidecarToken,
+          ).then(() => {
+            mode = 'done';
+            resolve();
+          });
         };
 
         const finalizePlaylist = (fullBuffer: Buffer) => {
           const playlistText = fullBuffer.toString('utf8');
           if (looksLikeMarkupOrJson(playlistText)) {
-            sendProxyError(res, 502, {
-              error: {
-                code: 'INVALID_STREAM_CONTENT',
-                message:
-                  'Upstream returned HTML, XML, or JSON instead of an HLS playlist.',
+            sendProxyError(
+              req,
+              res,
+              502,
+              {
+                error: {
+                  code: 'INVALID_STREAM_CONTENT',
+                  message:
+                    'Upstream returned HTML, XML, SVG, script, or JSON instead of an HLS playlist.',
+                },
               },
-            });
+              sidecarToken,
+            );
             finish();
             return;
           }
@@ -545,6 +785,27 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
             ref,
           );
 
+          if (
+            Buffer.byteLength(rewritten, 'utf8') > MAX_REWRITTEN_PLAYLIST_BYTES
+          ) {
+            sendProxyError(
+              req,
+              res,
+              502,
+              {
+                error: {
+                  code: 'PAYLOAD_TOO_LARGE',
+                  message:
+                    'Rewritten HLS playlist exceeds the 16 MB maximum size limit.',
+                },
+              },
+              sidecarToken,
+            );
+            finish();
+            return;
+          }
+
+          applyProxySecurityHeaders(res);
           res.setHeader(
             'Content-Type',
             'application/vnd.apple.mpegurl; charset=utf-8',
@@ -565,12 +826,18 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
           if (mode === 'playlist') {
             if (totalBytes > MAX_PLAYLIST_BYTES) {
               upstream.abort();
-              sendProxyError(res, 502, {
-                error: {
-                  code: 'PAYLOAD_TOO_LARGE',
-                  message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+              sendProxyError(
+                req,
+                res,
+                502,
+                {
+                  error: {
+                    code: 'PAYLOAD_TOO_LARGE',
+                    message: 'HLS playlist exceeds the 5 MB maximum size limit.',
+                  },
                 },
-              });
+                sidecarToken,
+              );
               finish();
             }
             return;
@@ -611,12 +878,18 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
         const onError = (err: Error) => {
           if (mode === 'done') return;
           if (!res.headersSent) {
-            sendProxyError(res, 502, {
-              error: {
-                code: 'UPSTREAM_NETWORK_ERROR',
-                message: `Upstream stream error: ${err.message}`,
+            sendProxyError(
+              req,
+              res,
+              502,
+              {
+                error: {
+                  code: 'UPSTREAM_NETWORK_ERROR',
+                  message: `Upstream stream error: ${err.message}`,
+                },
               },
-            });
+              sidecarToken,
+            );
           } else {
             res.destroy();
           }
@@ -633,17 +906,29 @@ export function createProxyRouter(options: ProxyRouterOptions = {}): Router {
         return;
       }
       if (err instanceof SsrfError) {
-        sendProxyError(res, err.statusCode, err.toProxyErrorBody());
+        sendProxyError(
+          req,
+          res,
+          err.statusCode,
+          err.toProxyErrorBody(),
+          sidecarToken,
+        );
         return;
       }
       const message =
         err instanceof Error ? err.message : 'Upstream proxy request failed.';
-      sendProxyError(res, 502, {
-        error: {
-          code: 'UPSTREAM_NETWORK_ERROR',
-          message,
+      sendProxyError(
+        req,
+        res,
+        502,
+        {
+          error: {
+            code: 'UPSTREAM_NETWORK_ERROR',
+            message,
+          },
         },
-      });
+        sidecarToken,
+      );
     } finally {
       res.removeListener('close', onClientClose);
     }

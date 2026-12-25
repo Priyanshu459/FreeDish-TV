@@ -48,7 +48,6 @@ const COUNTRY_CODE_MAP: Record<string, string> = {
   kr: 'South Korea',
   cn: 'China',
   br: 'Brazil',
-  pk: 'Pakistan',
   bd: 'Bangladesh',
   np: 'Nepal',
   lk: 'Sri Lanka',
@@ -128,16 +127,11 @@ export function normalizeHttpUrl(raw: string): string | null {
     return null;
   }
 
-  let userInfo = '';
-  let hostPort = authority;
   const atIdx = authority.lastIndexOf('@');
   if (atIdx !== -1) {
-    userInfo = authority.slice(0, atIdx + 1);
-    hostPort = authority.slice(atIdx + 1);
-  }
-  if (!hostPort) {
     return null;
   }
+  const hostPort = authority;
 
   let normalizedHostPort = '';
   if (hostPort.startsWith('[')) {
@@ -181,7 +175,7 @@ export function normalizeHttpUrl(raw: string): string | null {
     suffix = `/${suffix}`;
   }
 
-  return `${scheme}://${userInfo}${normalizedHostPort}${suffix}`;
+  return `${scheme}://${normalizedHostPort}${suffix}`;
 }
 
 export function computeChannelId(
@@ -243,7 +237,7 @@ function parseExtInf(line: string): PendingExtInf {
   const rawTitle = commaIdx >= 0 ? rest.slice(commaIdx + 1).trim() : '';
 
   const attrsPart = headerPart.replace(/^[+-]?\d+(?:\.\d+)?(?=\s|$)/, '').trim();
-  const attrs: Record<string, string> = {};
+  const attrs: Record<string, string> = Object.create(null);
   const attrRegex =
     /([a-zA-Z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"']+))/g;
 

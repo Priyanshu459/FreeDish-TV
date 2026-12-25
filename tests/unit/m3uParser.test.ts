@@ -17,7 +17,7 @@ describe('normalizeHttpUrl & computeChannelId', () => {
     );
   });
 
-  it('rejects non-HTTP(S) schemes, whitespace/control chars, and malformed URLs', () => {
+  it('rejects non-HTTP(S) schemes, whitespace/control chars, embedded credentials, and malformed URLs', () => {
     for (const bad of [
       '',
       '   ',
@@ -29,9 +29,33 @@ describe('normalizeHttpUrl & computeChannelId', () => {
       'https://example.com/bad\u0007.m3u8',
       'http://',
       'https://example.com:abc/live.m3u8',
+      'https://user:pass@example.com/live.m3u8',
+      'https://token@example.com/live.m3u8',
+      'http://admin:secret@[::1]:8080/live.m3u8',
     ]) {
       expect(normalizeHttpUrl(bad)).toBeNull();
     }
+  });
+
+  it('drops credentialed stream, logo, and referrer URLs during parseM3U', () => {
+    const m3u = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-logo="https://user:pass@cdn.example.com/logo.png",Cred Stream',
+      'https://user:pass@stream.example.com/live.m3u8',
+      '#EXTINF:-1 tvg-logo="https://user:pass@cdn.example.com/logo.png" http-referrer="https://u:p@ref.example.com/",Safe Stream Bad Meta',
+      '#EXTVLCOPT:http-referrer=https://u:p@vlc.example.com/',
+      'https://stream.example.com/safe.m3u8',
+    ].join('\n');
+
+    const result = parseM3U(m3u, { sourceType: 'international' });
+    expect(result.channels).toHaveLength(1);
+    expect(result.stats.skippedInvalid).toBe(1);
+    expect(result.channels[0]).toMatchObject({
+      name: 'Safe Stream Bad Meta',
+      url: 'https://stream.example.com/safe.m3u8',
+    });
+    expect(result.channels[0].logo).toBeUndefined();
+    expect(result.channels[0].httpReferrer).toBeUndefined();
   });
 
   it('produces deterministic Channel.id independent of playlistId and display name', () => {
@@ -250,4 +274,34 @@ describe('parseM3U', () => {
       expect(Boolean(channels[0].isFreeDishHighlight)).toBe(expectedHighlight);
     },
   );
+
+  it('does not map pk country code or .pk tvg-id to Pakistan', () => {
+    const m3u = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="Geo.pk@SD" tvg-country="PK",Geo News',
+      'https://example.com/geo.m3u8',
+      '#EXTINF:-1 tvg-id="HumTV.pk@SD",Hum TV',
+      'https://example.com/hum.m3u8',
+    ].join('\n');
+
+    const { channels } = parseM3U(m3u, { sourceType: 'international' });
+    expect(channels).toHaveLength(2);
+    expect(channels[0].country).not.toBe('Pakistan');
+    expect(channels[1].country).not.toBe('Pakistan');
+  });
+
+  it('safely handles __proto__ and constructor attribute keys without prototype pollution', () => {
+    const m3u = [
+      '#EXTM3U',
+      '#EXTINF:-1 __proto__="polluted" constructor="bad" prototype="bad" tvg-country="India",Safe Channel',
+      'https://example.com/safe.m3u8',
+    ].join('\n');
+
+    const { channels } = parseM3U(m3u, { sourceType: 'international' });
+    expect(channels).toHaveLength(1);
+    expect(channels[0].name).toBe('Safe Channel');
+    expect(channels[0].country).toBe('India');
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });

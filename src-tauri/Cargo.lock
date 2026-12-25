@@ -791,8 +791,10 @@ dependencies = [
 name = "freedish-tv"
 version = "1.0.0"
 dependencies = [
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",

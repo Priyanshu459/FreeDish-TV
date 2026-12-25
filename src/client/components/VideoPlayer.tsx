@@ -41,15 +41,23 @@ import type {
   StreamHealthStatus,
 } from '../../shared/types.js';
 import type { PlayerPrefs } from '../state/useAppState.js';
-import { resolveApiUrl } from '../api/baseUrl.js';
+import {
+  getApiAuthHeaders,
+  resolveApiUrl,
+  shouldAttachSidecarAuth,
+} from '../api/baseUrl.js';
 import {
   buildSmoothHlsConfig,
   classifyStreamFailure,
+  isSafePublicLogoUrl,
   isValidLogoImage,
   pickBestAudioTrackIndex,
   shouldShowTimelineSlider,
 } from './playerHelpers.js';
 import './VideoPlayer.css';
+
+const STARTUP_STALL_TIMEOUT_MS = 20_000;
+const MAX_CONSECUTIVE_EMPTY_FRAG_ERRORS = 4;
 
 export interface VideoPlayerProps {
   channel: Channel | null;
@@ -393,6 +401,7 @@ export function VideoPlayer({
   const onStreamHealthRef = useRef(onStreamHealth);
   onStreamHealthRef.current = onStreamHealth;
   const autoFallbackAttemptedForRef = useRef<string | null>(null);
+  const hasRenderedFrameRef = useRef<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
 
   const qualitySelectId = useId();
@@ -460,15 +469,18 @@ export function VideoPlayer({
     autoFallbackAttemptedForRef.current = null;
   }, [channel?.id, reloadNonce]);
 
+  const safeLogoUrl =
+    channel?.logo && isSafePublicLogoUrl(channel.logo) ? channel.logo : undefined;
+
   useEffect(() => {
     setLogoFailed(false);
     const img = logoImgRef.current;
-    if (channel?.logo && img?.complete && isValidLogoImage(img.naturalWidth, img.naturalHeight)) {
+    if (safeLogoUrl && img?.complete && isValidLogoImage(img.naturalWidth, img.naturalHeight)) {
       setLogoLoaded(true);
     } else {
       setLogoLoaded(false);
     }
-  }, [channel?.id, channel?.logo]);
+  }, [channel?.id, safeLogoUrl]);
 
   // Delay loading/buffering spinner so brief live-edge updates never flash distractingly
   useEffect(() => {
@@ -571,6 +583,17 @@ export function VideoPlayer({
     setAudioHint(null);
     setErrorState(null);
     isNativeHlsRef.current = false;
+    hasRenderedFrameRef.current = false;
+
+    let consecutiveFragErrors = 0;
+    let startupStallTimer: number | null = null;
+    const clearStartupStallTimer = () => {
+      if (startupStallTimer !== null) {
+        window.clearTimeout(startupStallTimer);
+        startupStallTimer = null;
+      }
+    };
+    let armStartupStallTimer = () => {};
 
     if (!channel || !video) {
       setPlayerStatus('idle');
@@ -598,11 +621,15 @@ export function VideoPlayer({
           err && typeof err === 'object' && 'name' in err
             ? String((err as { name: unknown }).name)
             : '';
+        if (errName === 'NotAllowedError') {
+          clearStartupStallTimer();
+        }
         // Browser autoplay gate: start video muted in real time and offer a clear Unmute button
         if (errName === 'NotAllowedError' && !prefsRef.current.muted) {
           video.muted = true;
           setAutoplayMuted(true);
           void video.play().catch(() => {
+            clearStartupStallTimer();
             // Keep ready state if browser blocks even muted playback
           });
         }
@@ -614,6 +641,11 @@ export function VideoPlayer({
         return;
       }
       const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      if (cur > 0) {
+        hasRenderedFrameRef.current = true;
+        consecutiveFragErrors = 0;
+        clearStartupStallTimer();
+      }
       const dur = video.duration;
 
       if (dur === Infinity) {
@@ -682,15 +714,20 @@ export function VideoPlayer({
       if (disposed) return;
       setIsPlaying(true);
       setPlayerStatus('playing');
+      armStartupStallTimer();
     };
     const onPlaying = () => {
       if (disposed) return;
+      hasRenderedFrameRef.current = true;
+      consecutiveFragErrors = 0;
+      clearStartupStallTimer();
       setIsPlaying(true);
       setPlayerStatus('playing');
       onStreamHealthRef.current?.(channel.url, 'ok');
     };
     const onPause = () => {
       if (disposed) return;
+      clearStartupStallTimer();
       setIsPlaying(false);
       setPlayerStatus((prev) => (prev === 'error' ? prev : 'ready'));
     };
@@ -724,11 +761,87 @@ export function VideoPlayer({
     video.addEventListener('resize', onResize);
 
     if (Hls.isSupported()) {
-      const hls = new Hls(buildSmoothHlsConfig());
+      const hls = new Hls({
+        ...buildSmoothHlsConfig(),
+        xhrSetup: (xhr, url) => {
+          if (shouldAttachSidecarAuth(url)) {
+            const token = getApiAuthHeaders()['X-FreeDish-Token'];
+            if (token) {
+              xhr.setRequestHeader('X-FreeDish-Token', token);
+            }
+          }
+        },
+        fetchSetup: (context, initParams) => {
+          if (shouldAttachSidecarAuth(context.url)) {
+            const headers = new Headers(
+              (initParams as RequestInit | undefined)?.headers,
+            );
+            const token = getApiAuthHeaders()['X-FreeDish-Token'];
+            if (token) {
+              headers.set('X-FreeDish-Token', token);
+            }
+            return new Request(context.url, {
+              ...(initParams as RequestInit),
+              headers,
+            });
+          }
+          return new Request(context.url, initParams as RequestInit);
+        },
+      });
       hlsRef.current = hls;
       let mediaRecoveryAttempted = false;
       let networkRetryCount = 0;
       let stallCount = 0;
+
+      const triggerStallFailure = (
+        health: StreamHealthStatus,
+        message: string,
+      ) => {
+        if (disposed || hlsRef.current !== hls) {
+          return;
+        }
+        clearStartupStallTimer();
+        hls.destroy();
+        if (hlsRef.current === hls) {
+          hlsRef.current = null;
+        }
+        onStreamHealthRef.current?.(channel.url, health);
+        setPlayerStatus('error');
+        setErrorState({
+          code: 'STREAM_STALLED',
+          title: 'Stream Unavailable',
+          message,
+        });
+      };
+
+      armStartupStallTimer = () => {
+        if (
+          disposed ||
+          hasRenderedFrameRef.current ||
+          video.paused ||
+          hlsRef.current !== hls ||
+          startupStallTimer !== null
+        ) {
+          return;
+        }
+        startupStallTimer = window.setTimeout(() => {
+          startupStallTimer = null;
+          if (
+            disposed ||
+            hasRenderedFrameRef.current ||
+            video.paused ||
+            hlsRef.current !== hls
+          ) {
+            return;
+          }
+          if (video.readyState < 2 && video.buffered.length === 0) {
+            triggerStallFailure(
+              'timeout',
+              'This stream stalled during startup without delivering playable video frames. Retry or switch channels.',
+            );
+          }
+        }, STARTUP_STALL_TIMEOUT_MS);
+      };
 
       const selectOptimalAudio = (tracks: readonly MediaPlaylist[]) => {
         if (tracks.length === 0) {
@@ -823,6 +936,12 @@ export function VideoPlayer({
         },
       );
 
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (disposed || hlsRef.current !== hls) return;
+        consecutiveFragErrors = 0;
+        clearStartupStallTimer();
+      });
+
       hls.on(Hls.Events.ERROR, (_event, data: ErrorData) => {
         if (disposed || hlsRef.current !== hls) {
           return;
@@ -830,6 +949,22 @@ export function VideoPlayer({
 
         // Smooth non-fatal buffer stall & transient fragment recovery (YouTube-like live stability)
         if (!data.fatal) {
+          const isFragFailure =
+            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR;
+
+          if (isFragFailure && video.buffered.length === 0) {
+            consecutiveFragErrors += 1;
+            if (consecutiveFragErrors >= MAX_CONSECUTIVE_EMPTY_FRAG_ERRORS) {
+              triggerStallFailure(
+                'dead',
+                'This stream failed repeatedly while loading initial video segments. Retry or switch channels.',
+              );
+              return;
+            }
+          }
+
           if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR) {
             stallCount += 1;
             if (stallCount >= 2 && hls.autoLevelEnabled && hls.currentLevel > 0) {
@@ -872,6 +1007,7 @@ export function VideoPlayer({
           autoFallbackAttemptedForRef.current !== loadKey
         ) {
           autoFallbackAttemptedForRef.current = loadKey;
+          clearStartupStallTimer();
           hls.destroy();
           if (hlsRef.current === hls) {
             hlsRef.current = null;
@@ -884,6 +1020,7 @@ export function VideoPlayer({
         if (hlsRef.current === hls) {
           hlsRef.current = null;
         }
+        clearStartupStallTimer();
 
         const healthStatus: StreamHealthStatus =
           parsedError.code === 'CODEC_HEVC_UNSUPPORTED'
@@ -903,6 +1040,7 @@ export function VideoPlayer({
 
       return () => {
         disposed = true;
+        clearStartupStallTimer();
         video.removeEventListener('play', onPlay);
         video.removeEventListener('playing', onPlaying);
         video.removeEventListener('pause', onPause);
@@ -968,6 +1106,7 @@ export function VideoPlayer({
 
       return () => {
         disposed = true;
+        clearStartupStallTimer();
         video.removeEventListener('play', onPlay);
         video.removeEventListener('playing', onPlaying);
         video.removeEventListener('pause', onPause);
@@ -1366,7 +1505,7 @@ export function VideoPlayer({
         : qualityLevels.find((q) => q.index === selectedQuality)?.label || 'Manual';
 
   const showLiveDot = Boolean(channel) && isStreamLive;
-  const showLogo = Boolean(channel?.logo) && !logoFailed;
+  const showLogo = Boolean(safeLogoUrl) && !logoFailed;
 
   return (
     <section
@@ -1719,10 +1858,10 @@ export function VideoPlayer({
             <span className="telemetry-monogram">
               {channel ? computeMonogram(channel.name) : 'TV'}
             </span>
-            {showLogo && channel?.logo ? (
+            {showLogo && safeLogoUrl ? (
               <img
                 ref={logoImgRef}
-                src={channel.logo}
+                src={safeLogoUrl}
                 alt=""
                 referrerPolicy="no-referrer"
                 className="telemetry-logo-img"

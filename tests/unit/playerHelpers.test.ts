@@ -4,6 +4,7 @@ import {
   classifyStreamFailure,
   formatChannelCount,
   hasOnlyUnsupportedVideoCodec,
+  isSafePublicLogoUrl,
   isValidLogoImage,
   pickBestAudioTrackIndex,
   shouldShowTimelineSlider,
@@ -134,6 +135,7 @@ describe('playerHelpers', () => {
       expect(cfg.fragLoadingMaxRetry).toBeGreaterThanOrEqual(4);
       expect(cfg.manifestLoadingMaxRetry).toBeGreaterThanOrEqual(2);
       expect(cfg.levelLoadingMaxRetry).toBeGreaterThanOrEqual(4);
+      expect(cfg.startFragPrefetch).toBe(true);
     });
   });
 
@@ -190,6 +192,58 @@ describe('playerHelpers', () => {
         () => true,
       );
       expect(result.canRetryDirect).toBe(false);
+    });
+
+    it('marks STREAM_STALLED and FRAG_STALL_ERROR as non-retryable via alternate transport', () => {
+      expect(
+        classifyStreamFailure(
+          { code: 'STREAM_STALLED', message: 'Stalled on startup' },
+          () => true,
+        ).canRetryDirect,
+      ).toBe(false);
+      expect(
+        classifyStreamFailure(
+          { code: 'FRAG_STALL_ERROR', message: 'Repeated fragment failures' },
+          () => true,
+        ).canRetryDirect,
+      ).toBe(false);
+    });
+  });
+
+  describe('isSafePublicLogoUrl', () => {
+    it('allows clean public http/https logo URLs', () => {
+      expect(isSafePublicLogoUrl('https://upload.wikimedia.org/logo.png')).toBe(true);
+      expect(isSafePublicLogoUrl('http://cdn.example.org/channels/dd.png')).toBe(true);
+    });
+
+    it.each([
+      '',
+      '   ',
+      'javascript:alert(1)',
+      'data:image/png;base64,iVBORw0KGgo=',
+      'file:///C:/Windows/win.ini',
+      'https://user:pass@upload.wikimedia.org/logo.png',
+      'http://127.0.0.1:4170/logo.png',
+      'http://2130706433/logo.png',
+      'http://0x7f000001/logo.png',
+      'http://0177.0.0.1/logo.png',
+      'http://100.64.0.1/logo.png',
+      'http://192.168.1.1/logo.png',
+      'http://169.254.169.254/latest/meta-data',
+      'http://10.0.0.1/logo.png',
+      'http://172.16.0.1/logo.png',
+      'http://0.0.0.0/logo.png',
+      'http://[::1]/logo.png',
+      'http://[::]/logo.png',
+      'http://[fe80::1]/logo.png',
+      'http://[fc00::1]/logo.png',
+      'http://[fd00::1]/logo.png',
+      'http://[::ffff:127.0.0.1]/logo.png',
+      'http://localhost/logo.png',
+      'http://router.local/logo.png',
+      'http://metadata.internal/logo.png',
+    ])('blocks unsafe or non-public logo URL %j', (badUrl) => {
+      expect(isSafePublicLogoUrl(badUrl)).toBe(false);
     });
   });
 });

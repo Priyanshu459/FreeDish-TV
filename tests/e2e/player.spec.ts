@@ -337,4 +337,85 @@ test.describe('1080p HLS Video Player E2E', () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('escalates stalled/empty-segment streams to Stream Unavailable recovery overlay instead of infinite buffering', async ({
+    page,
+  }) => {
+    test.setTimeout(45_000);
+    const pageErrors: Error[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err));
+
+    // Intercept proxied requests for our synthetic stalled stream so the manifest
+    // succeeds (200 OK) while every TS segment immediately fails (502), mirroring
+    // broken Astra streams that trigger repeated FRAG_LOAD_ERROR with 0 buffered data.
+    await page.route('**/api/proxy**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      const target = reqUrl.searchParams.get('url') ?? '';
+      if (target === 'https://stalled-test.invalid/master.m3u8') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/vnd.apple.mpegurl',
+          body: [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:3',
+            '#EXT-X-MEDIA-SEQUENCE:1',
+            '#EXTINF:3.0,',
+            'https://stalled-test.invalid/seg1.ts',
+            '#EXTINF:3.0,',
+            'https://stalled-test.invalid/seg2.ts',
+          ].join('\n'),
+        });
+        return;
+      }
+      if (target.startsWith('https://stalled-test.invalid/seg')) {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: {
+              code: 'UPSTREAM_HTTP_ERROR',
+              message: 'Upstream returned truncated segment',
+              upstreamStatus: 502,
+            },
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto('/');
+
+    await page.getByRole('button', { name: 'Import M3U' }).click();
+    const dialog = page.locator('dialog[open]');
+    await dialog.getByRole('button', { name: 'Paste M3U / Upload File' }).click();
+    await dialog.getByLabel('Playlist Name (optional)').fill('Stalled Signal Check');
+    await dialog
+      .getByLabel('M3U Playlist Content')
+      .fill(
+        [
+          '#EXTM3U',
+          '#EXTINF:-1 tvg-country="United States" group-title="Kids",Stalled Broken Stream',
+          'https://stalled-test.invalid/master.m3u8',
+        ].join('\n'),
+      );
+    await dialog.getByRole('button', { name: 'Import M3U Content' }).click();
+    await expect(dialog).toBeHidden();
+
+    await page
+      .locator('.channel-card-main', { hasText: 'Stalled Broken Stream' })
+      .click();
+
+    const alertOverlay = page.locator('.player-viewport [role="alert"]');
+    await expect(alertOverlay).toBeVisible({ timeout: 25_000 });
+    await expect(alertOverlay).toContainText('Stream Unavailable');
+    await expect(alertOverlay).toContainText('STREAM_STALLED');
+    await expect(alertOverlay.getByRole('button', { name: 'Retry Stream' })).toBeVisible();
+    await expect(alertOverlay.getByRole('button', { name: 'Switch to Direct' })).toBeVisible();
+    await expect(alertOverlay.getByRole('button', { name: 'Copy Stream URL' })).toBeVisible();
+    await expect(alertOverlay.getByRole('button', { name: 'Next Channel' })).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { getFallbackChannels } from '../../src/server/data/fallbackCatalog.js';
 import {
   extractFacets,
   filterChannels,
@@ -175,6 +176,22 @@ describe('extractFacets', () => {
       countries: ['Germany', 'India', 'United Kingdom'],
       languages: ['English', 'Hindi', 'Tamil'],
     });
+  });
+
+  it('excludes Pakistan from fallback catalog country facets and includes working Disney Channel', () => {
+    const { freedish, international } = getFallbackChannels();
+    const allFallback = [...freedish, ...international];
+    const facets = extractFacets(allFallback);
+
+    expect(facets.countries).not.toContain('Pakistan');
+    expect(facets.countries).toContain('India');
+    expect(
+      international.some(
+        (ch) =>
+          ch.name.includes('Disney Channel') &&
+          ch.url === 'http://edge02.cdn.omxx.net/live/en/us/unit/disney_channel/index.m3u8',
+      ),
+    ).toBe(true);
   });
 });
 

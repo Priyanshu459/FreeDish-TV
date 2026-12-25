@@ -2,6 +2,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/server/app.js';
+import { rewriteHlsPlaylist } from '../../src/server/routes/proxy.js';
 import type { ProxyErrorBody } from '../../src/shared/types.js';
 
 interface RunningServer {
@@ -160,6 +161,48 @@ describe('GET/HEAD/OPTIONS /api/proxy integration', () => {
       if (urlObj.pathname === '/disguised-html.m3u8') {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end('   \n<!DOCTYPE html><html><body>Maintenance</body></html>');
+        return;
+      }
+
+      if (urlObj.pathname === '/svg-xss') {
+        res.writeHead(200, { 'Content-Type': 'image/svg+xml' });
+        res.end('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>');
+        return;
+      }
+
+      if (urlObj.pathname === '/js-payload') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+        res.end('alert(1);');
+        return;
+      }
+
+      if (urlObj.pathname === '/app-js-payload') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript' });
+        res.end('console.log(1);');
+        return;
+      }
+
+      if (urlObj.pathname === '/pdf-payload') {
+        res.writeHead(200, { 'Content-Type': 'application/pdf' });
+        res.end('%PDF-1.4\n1 0 obj\n<<>>\nendobj');
+        return;
+      }
+
+      if (urlObj.pathname === '/css-payload') {
+        res.writeHead(200, { 'Content-Type': 'text/css' });
+        res.end('body { background: red; }');
+        return;
+      }
+
+      if (urlObj.pathname === '/disguised-svg.m3u8') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('  <svg onload=alert(1)></svg>');
+        return;
+      }
+
+      if (urlObj.pathname === '/disguised-script.m3u8') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end('<script>alert(1)</script>');
         return;
       }
 
@@ -443,5 +486,86 @@ describe('GET/HEAD/OPTIONS /api/proxy integration', () => {
     expect(timeoutRes.status).toBe(504);
     const timeoutBody = (await timeoutRes.json()) as ProxyErrorBody;
     expect(timeoutBody.error.code).toBe('UPSTREAM_TIMEOUT');
+  });
+
+  it('rejects SVG, JS, CSS, PDF MIME types and disguised <svg>/<script> payloads with 502 INVALID_STREAM_CONTENT', async () => {
+    for (const path of [
+      '/svg-xss',
+      '/js-payload',
+      '/app-js-payload',
+      '/pdf-payload',
+      '/css-payload',
+      '/disguised-svg.m3u8',
+      '/disguised-script.m3u8',
+    ]) {
+      const res = await fetch(
+        `${permissiveAppServer.baseUrl}/api/proxy?url=${encodeURIComponent(`${upstream.baseUrl}${path}`)}`,
+      );
+      expect(res.status, `Expected 502 for ${path}`).toBe(502);
+      const body = (await res.json()) as ProxyErrorBody;
+      expect(body.error.code).toBe('INVALID_STREAM_CONTENT');
+    }
+  });
+
+  it('sets X-Content-Type-Options: nosniff, sandbox CSP, and X-Frame-Options: DENY on proxied playlists and media responses', async () => {
+    const playlistRes = await fetch(
+      `${permissiveAppServer.baseUrl}/api/proxy?url=${encodeURIComponent(`${upstream.baseUrl}/master.m3u8`)}`,
+    );
+    expect(playlistRes.status).toBe(200);
+    expect(playlistRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(playlistRes.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; sandbox",
+    );
+    expect(playlistRes.headers.get('x-frame-options')).toBe('DENY');
+
+    const mediaRes = await fetch(
+      `${permissiveAppServer.baseUrl}/api/proxy?url=${encodeURIComponent(`${upstream.baseUrl}/media/segment.ts`)}`,
+    );
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(mediaRes.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; sandbox",
+    );
+    expect(mediaRes.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  it('rewriteHlsPlaylist neutralizes non-http(s) URI attributes to URI="" and comments out blocked segment URIs', () => {
+    const rawPlaylist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="javascript:alert(1)"',
+      '#EXT-X-MAP:URI="file:///etc/passwd"',
+      '#EXTINF:2.0,',
+      'javascript:alert(1)',
+      '#EXTINF:2.0,',
+      'file:///etc/passwd',
+      '#EXTINF:2.0,',
+      'seg_001.ts',
+    ].join('\n');
+
+    const rewritten = rewriteHlsPlaylist(
+      rawPlaylist,
+      'https://cdn.example.com/live/master.m3u8',
+    );
+    const lines = rewritten.split('\n');
+    expect(lines[1]).toBe('#EXT-X-KEY:METHOD=AES-128,URI=""');
+    expect(lines[2]).toBe('#EXT-X-MAP:URI=""');
+    expect(lines[4]).toBe('# blocked-uri');
+    expect(lines[6]).toBe('# blocked-uri');
+    expect(lines[8]).toBe(
+      '/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Flive%2Fseg_001.ts',
+    );
+    expect(rewritten).not.toContain('javascript:');
+    expect(rewritten).not.toContain('file:///');
+  });
+
+  it('sanitizes and omits invalid Range headers instead of forwarding them upstream', async () => {
+    const target = `${upstream.baseUrl}/echo-headers.m3u8`;
+    const res = await fetch(
+      `${permissiveAppServer.baseUrl}/api/proxy?url=${encodeURIComponent(target)}`,
+      { headers: { Range: 'items=0-10; evil=1' } },
+    );
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(lastUpstreamHeaders.range).toBeUndefined();
   });
 });

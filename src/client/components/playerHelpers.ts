@@ -69,6 +69,126 @@ export function isValidLogoImage(
   return naturalWidth >= 16 && naturalHeight >= 16;
 }
 
+const IPV4_DOTTED_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function isPrivateOrReservedIpv4(host: string): boolean {
+  const match = IPV4_DOTTED_RE.exec(host);
+  if (!match) {
+    return false;
+  }
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  const c = Number(match[3]);
+  const d = Number(match[4]);
+  if (
+    a > 255 ||
+    b > 255 ||
+    c > 255 ||
+    d > 255
+  ) {
+    return true;
+  }
+  if (a === 0 || a === 10 || a === 127) {
+    return true;
+  }
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  if (a === 100 && b >= 64 && b <= 127) {
+    return true;
+  }
+  return false;
+}
+
+function isPrivateOrReservedIpv6(host: string): boolean {
+  const unbracketed =
+    host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (!unbracketed.includes(':')) {
+    return false;
+  }
+  const lower = unbracketed.toLowerCase();
+  if (lower === '::' || lower === '::1') {
+    return true;
+  }
+  if (lower.startsWith('::ffff:')) {
+    return true;
+  }
+  if (lower.startsWith('fc') || lower.startsWith('fd')) {
+    return true;
+  }
+  if (
+    lower.startsWith('fe8') ||
+    lower.startsWith('fe9') ||
+    lower.startsWith('fea') ||
+    lower.startsWith('feb')
+  ) {
+    return true;
+  }
+  if (
+    lower.startsWith('fec') ||
+    lower.startsWith('fed') ||
+    lower.startsWith('fee') ||
+    lower.startsWith('fef')
+  ) {
+    return true;
+  }
+  if (lower.startsWith('64:ff9b:') || lower.startsWith('2002:') || lower.startsWith('100::')) {
+    return true;
+  }
+  return false;
+}
+
+export function isSafePublicLogoUrl(rawUrl: string | undefined | null): boolean {
+  if (typeof rawUrl !== 'string') {
+    return false;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  if (parsed.username !== '' || parsed.password !== '') {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) {
+    return false;
+  }
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return false;
+  }
+
+  if (isPrivateOrReservedIpv4(host) || isPrivateOrReservedIpv6(host)) {
+    return false;
+  }
+
+  return true;
+}
+
 export function splitMatchSegments(text: string, query: string): MatchSegment[] {
   const trimmed = query.trim();
   if (!trimmed) {
@@ -111,6 +231,7 @@ export function formatChannelCount(count: number): string {
 export function buildSmoothHlsConfig() {
   return {
     enableWorker: true,
+    startFragPrefetch: true,
     capLevelToPlayerSize: true,
     startLevel: -1,
     testBandwidth: true,
@@ -194,8 +315,10 @@ export function classifyStreamFailure(
   const code = error.code || 'STREAM_ERROR';
   const status = error.status;
   const isDeadHttp = status === 404 || status === 410 || status === 451;
+  const isStallFailure = code === 'STREAM_STALLED' || code === 'FRAG_STALL_ERROR';
   const isRecoverableTransport =
     !isDeadHttp &&
+    !isStallFailure &&
     (status === 403 ||
       code === 'HTTP_403' ||
       code === 'NETWORK_ERROR' ||

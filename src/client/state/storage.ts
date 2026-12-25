@@ -15,6 +15,10 @@ export const STORAGE_KEYS = {
   playerPrefs: 'freetv.v1.playerPrefs',
 } as const;
 
+const MAX_LAST_CHANNEL_ID_LENGTH = 256;
+const MAX_SAVED_PLAYLISTS = 25;
+const MAX_PLAYLIST_RAW_BYTES = 5 * 1024 * 1024;
+
 export const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
   volume: 0.85,
   muted: false,
@@ -88,6 +92,7 @@ function isValidPlaylistRecord(value: unknown): value is ImportedPlaylist {
     typeof obj.name === 'string' &&
     validKind &&
     typeof obj.rawContent === 'string' &&
+    obj.rawContent.length <= MAX_PLAYLIST_RAW_BYTES &&
     typeof obj.channelCount === 'number' &&
     Number.isFinite(obj.channelCount) &&
     typeof obj.updatedAt === 'string' &&
@@ -109,7 +114,7 @@ export function loadPlaylists(): ImportedPlaylist[] {
     if (!Array.isArray(parsed)) {
       return [];
     }
-    return parsed.filter(isValidPlaylistRecord);
+    return parsed.filter(isValidPlaylistRecord).slice(0, MAX_SAVED_PLAYLISTS);
   } catch {
     return [];
   }
@@ -121,7 +126,10 @@ export function savePlaylists(playlists: readonly ImportedPlaylist[]): void {
     return;
   }
   try {
-    storage.setItem(STORAGE_KEYS.playlists, JSON.stringify(playlists));
+    const bounded = playlists
+      .filter((pl) => pl.rawContent.length <= MAX_PLAYLIST_RAW_BYTES)
+      .slice(0, MAX_SAVED_PLAYLISTS);
+    storage.setItem(STORAGE_KEYS.playlists, JSON.stringify(bounded));
   } catch {
     // Ignore quota or storage restriction errors
   }
@@ -140,9 +148,13 @@ export function loadLastChannelId(): string | null {
     // Support both raw string or JSON stringified value
     if (raw.startsWith('"')) {
       const parsed: unknown = JSON.parse(raw);
-      return typeof parsed === 'string' && parsed.length > 0 ? parsed : null;
+      return typeof parsed === 'string' &&
+        parsed.length > 0 &&
+        parsed.length <= MAX_LAST_CHANNEL_ID_LENGTH
+        ? parsed
+        : null;
     }
-    return raw.length > 0 ? raw : null;
+    return raw.length > 0 && raw.length <= MAX_LAST_CHANNEL_ID_LENGTH ? raw : null;
   } catch {
     return null;
   }
@@ -154,7 +166,7 @@ export function saveLastChannelId(channelId: string | null): void {
     return;
   }
   try {
-    if (!channelId) {
+    if (!channelId || channelId.length > MAX_LAST_CHANNEL_ID_LENGTH) {
       storage.removeItem(STORAGE_KEYS.lastChannelId);
     } else {
       storage.setItem(STORAGE_KEYS.lastChannelId, channelId);

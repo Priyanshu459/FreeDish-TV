@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,10 +13,20 @@ export interface AppOptions {
   ssrfPolicy?: SsrfPolicyOptions;
   proxyTimeoutMs?: number;
   serveStatic?: boolean;
+  sidecarToken?: string;
 }
 
 const TRUSTED_DESKTOP_ORIGIN_RE =
   /^(tauri:\/\/localhost|https?:\/\/(tauri\.localhost|localhost|127\.0\.0\.1)(:\d+)?)$/i;
+
+const ALLOWED_LOCAL_HOST_RE =
+  /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
+function verifySidecarToken(provided: string, expected: string): boolean {
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
 
 function resolveClientDistDir(): string | null {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -37,12 +48,35 @@ export function createApp(options: AppOptions = {}): express.Express {
   app.disable('x-powered-by');
 
   const proxyTimeoutMs = options.proxyTimeoutMs ?? 10_000;
+  const sidecarToken =
+    (options.sidecarToken ?? process.env.FREEDISH_SIDECAR_TOKEN)?.trim() ||
+    undefined;
   const catalogService = new CatalogService({
     disableLiveFetch: options.disableLiveFetch,
     ssrfPolicy: options.ssrfPolicy,
   });
 
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+    next();
+  });
+
   app.use('/api', (req, res, next) => {
+    const hostHeader =
+      typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    if (!ALLOWED_LOCAL_HOST_RE.test(hostHeader)) {
+      res.status(403).json({
+        error: {
+          code: 'SSRF_BLOCKED',
+          message: 'Invalid Host header.',
+        },
+      });
+      return;
+    }
+
     const origin =
       typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const isTrustedOrigin =
@@ -58,18 +92,37 @@ export function createApp(options: AppOptions = {}): express.Express {
 
     const isProxyRoute =
       req.path === '/proxy' || req.path.startsWith('/proxy/');
-    if (isProxyRoute) {
-      next();
-      return;
-    }
 
-    if (isTrustedOrigin) {
+    if (!isProxyRoute && isTrustedOrigin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.vary('Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        sidecarToken
+          ? 'Content-Type, Range, X-FreeDish-Token'
+          : 'Content-Type, Range',
+      );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
+        return;
+      }
+    }
+
+    if (sidecarToken && req.method !== 'OPTIONS' && req.path !== '/health') {
+      const rawToken = req.headers['x-freedish-token'];
+      const providedToken = typeof rawToken === 'string' ? rawToken : '';
+      if (!providedToken || !verifySidecarToken(providedToken, sidecarToken)) {
+        if (isProxyRoute && isTrustedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+          res.vary('Origin');
+        }
+        res.status(401).json({
+          error: {
+            code: 'INVALID_URL',
+            message: 'Unauthorized sidecar request.',
+          },
+        });
         return;
       }
     }
@@ -122,6 +175,7 @@ export function createApp(options: AppOptions = {}): express.Express {
     createProxyRouter({
       ssrfPolicy: options.ssrfPolicy,
       proxyTimeoutMs,
+      sidecarToken,
     }),
   );
 

@@ -16,7 +16,7 @@ import {
   sortChannelsForDisplay,
 } from '../../shared/catalogFilter.js';
 import { parseM3U } from '../../shared/m3uParser.js';
-import { resolveApiUrl } from '../api/baseUrl.js';
+import { getApiAuthHeaders, resolveApiUrl } from '../api/baseUrl.js';
 import {
   clampVolume,
   loadFavorites,
@@ -140,7 +140,10 @@ export function useAppState(): UseAppStateReturn {
     setIsLoadingCatalog(true);
     setCatalogError(null);
 
-    fetch(resolveApiUrl('/api/catalog'), { signal: controller.signal })
+    fetch(resolveApiUrl('/api/catalog'), {
+      signal: controller.signal,
+      headers: getApiAuthHeaders(),
+    })
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`Catalog request failed (HTTP ${res.status})`);

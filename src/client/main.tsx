@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/global.css';
 import { App } from './App.js';
-import { initApiBaseUrl, isTauriRuntime } from './api/baseUrl.js';
+import { initApiAuthToken, initApiBaseUrl, isTauriRuntime } from './api/baseUrl.js';
 
 const rootEl = document.getElementById('root');
 if (!rootEl) {
@@ -92,7 +92,7 @@ function renderTauriError(message: string, onRetry: () => void) {
 
 function bootstrapTauriApp() {
   renderTauriLoading();
-  void initApiBaseUrl()
+  void Promise.all([initApiBaseUrl(), initApiAuthToken()])
     .then(() => {
       renderApp();
     })

@@ -240,6 +240,37 @@ describe('Challenger SSRF, Concurrency, Backpressure, Boundary & Build Probes', 
         return;
       }
 
+      if (urlObj.pathname === '/stall-after-partial.ts') {
+        res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+        res.write(Buffer.from([0x47, 0x40, 0x00, 0x10, 0xaa, 0xbb]));
+        const keepOpen = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.end();
+          }
+        }, 5_000);
+        res.on('close', () => clearTimeout(keepOpen));
+        return;
+      }
+
+      if (urlObj.pathname === '/healthy-slow-chunks.ts') {
+        res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+        let count = 0;
+        const interval = setInterval(() => {
+          if (res.destroyed || res.writableEnded) {
+            clearInterval(interval);
+            return;
+          }
+          res.write(Buffer.alloc(16, 0x47));
+          count += 1;
+          if (count >= 4) {
+            clearInterval(interval);
+            res.end();
+          }
+        }, 120);
+        res.on('close', () => clearInterval(interval));
+        return;
+      }
+
       res.writeHead(404);
       res.end('Not found');
     });
@@ -286,6 +317,15 @@ describe('Challenger SSRF, Concurrency, Backpressure, Boundary & Build Probes', 
     { label: 'IPv6 unspecified ::', url: 'http://[::]/' },
     { label: 'IPv6 link-local fe80::1', url: 'http://[fe80::1]/' },
     { label: 'IPv6 ULA fc00::1', url: 'http://[fc00::1]/' },
+    { label: 'IPv6 site-local fec0::1', url: 'http://[fec0::1]/' },
+    { label: 'IPv6 NAT64 64:ff9b::7f00:1', url: 'http://[64:ff9b::7f00:1]/' },
+    { label: 'IPv6 6to4 2002:7f00:1::', url: 'http://[2002:7f00:1::]/' },
+    { label: 'IPv6 Teredo 2001:0::1', url: 'http://[2001:0::1]/' },
+    { label: 'IPv6 Discard 100::1', url: 'http://[100::1]/' },
+    { label: 'IPv6 Documentation 2001:db8::1', url: 'http://[2001:db8::1]/' },
+    { label: 'dangerous port 22 (SSH)', url: 'http://93.184.216.34:22/' },
+    { label: 'dangerous port 3306 (MySQL)', url: 'http://93.184.216.34:3306/' },
+    { label: 'dangerous port 6379 (Redis)', url: 'http://93.184.216.34:6379/' },
     { label: 'mixed-case trailing dot LOCALHOST.', url: 'http://LOCALHOST./' },
     { label: 'mixed-case sub.LOCALHOST.', url: 'http://sub.LOCALHOST./' },
     { label: 'metadata.google.internal.', url: 'http://metadata.google.internal./' },
@@ -665,6 +705,37 @@ describe('Challenger SSRF, Concurrency, Backpressure, Boundary & Build Probes', 
           resolve();
         });
       });
+    }
+  });
+
+  it('closes binary pipe(res) cleanly on idle timeout after partial bytes without killing active chunked streaming', async () => {
+    const shortTimeoutServer = await startHttpServer(
+      createApp({
+        disableLiveFetch: true,
+        ssrfPolicy: { allowTestLoopbackPorts: [upstream.port] },
+        proxyTimeoutMs: 250,
+      }),
+    );
+
+    try {
+      // Stalled after partial bytes -> must abort cleanly shortly after 250ms, not wait 5s
+      const start = Date.now();
+      const stalledRes = await fetch(
+        `${shortTimeoutServer.baseUrl}/api/proxy?url=${encodeURIComponent(`${upstream.baseUrl}/stall-after-partial.ts`)}`,
+      );
+      expect(stalledRes.status).toBe(200);
+      await expect(stalledRes.arrayBuffer()).rejects.toThrow();
+      expect(Date.now() - start).toBeLessThan(2_000);
+
+      // Active streaming sending chunks every 120ms (< 250ms idle) totaling ~480ms (> 250ms total) -> completes
+      const healthyRes = await fetch(
+        `${shortTimeoutServer.baseUrl}/api/proxy?url=${encodeURIComponent(`${upstream.baseUrl}/healthy-slow-chunks.ts`)}`,
+      );
+      expect(healthyRes.status).toBe(200);
+      const healthyBuf = Buffer.from(await healthyRes.arrayBuffer());
+      expect(healthyBuf.length).toBe(64);
+    } finally {
+      await shortTimeoutServer.close();
     }
   });
 });
