@@ -4,6 +4,12 @@ A modern web application and standalone Windows desktop app (built with **React*
 
 > **Legal Notice:** FreeDish TV only indexes and plays publicly available free-to-air (FTA), public-broadcast, and official FAST live streams (and user-imported `.m3u` / `.m3u8` playlists). It does not include, scrape, or bypass DRM for paid subscription channels.
 
+## Demo Video
+
+[![FreeDish TV Demo](docs/demo-preview.jpg)](docs/demo.mp4)
+
+**[Watch / Download the full demo video (`docs/demo.mp4`, 56s, 1918×1018, 8.2 MB)](docs/demo.mp4)** — shows live playback, theater/fullscreen controls, real-time search recommendations, favorites, and channel filtering in the standalone Windows desktop app.
+
 ## Features
 
 - **1,500+ Live Channels** — Indian Free Dish (including DD National HD, DD News HD, DD India HD, and regional public channels) plus international FTA/public/FAST networks (such as France 24 English, etc.), plus custom M3U playlist import.
